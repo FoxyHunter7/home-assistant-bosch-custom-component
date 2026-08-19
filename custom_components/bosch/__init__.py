@@ -185,7 +185,25 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
 
 
 async def async_update_options(hass: HomeAssistant, entry: ConfigEntry):
-    """Reload entry if options change."""
+    """Reload entry if options change.
+
+    This listener also fires whenever `entry.data` changes (e.g. when we
+    persist refreshed EasyControl OAuth tokens), not only when options
+    change. `BoschGatewayEntry._async_persist_oauth_tokens` sets
+    `_skip_next_reload` right before updating the entry so that a token
+    refresh does not trigger a full integration reload.
+    """
+    uuid = entry.data.get(UUID)
+    gateway_entry: BoschGatewayEntry | None = hass.data.get(DOMAIN, {}).get(
+        uuid, {}
+    ).get(BOSCH_GATEWAY_ENTRY)
+    if gateway_entry is not None and gateway_entry._skip_next_reload:
+        gateway_entry._skip_next_reload = False
+        _LOGGER.debug(
+            "Skipping reload for %s; entry was updated only to persist OAuth tokens.",
+            entry.entry_id,
+        )
+        return
     _LOGGER.debug("Reloading entry %s", entry.entry_id)
     await hass.config_entries.async_reload(entry.entry_id)
 
@@ -231,6 +249,7 @@ class BoschGatewayEntry:
         self._signal_registered = False
         self.supported_platforms = []
         self._update_lock = None
+        self._skip_next_reload = False
 
     @property
     def device_id(self) -> str:
@@ -266,6 +285,10 @@ class BoschGatewayEntry:
         self._refresh_token = token_data[REFRESH_TOKEN]
         self._token_expires_at = token_data[TOKEN_EXPIRES_AT]
 
+        # Prevent async_update_options() from reloading the whole entry;
+        # it is registered as a generic update listener and would
+        # otherwise fire on this data-only change too.
+        self._skip_next_reload = True
         self.hass.config_entries.async_update_entry(
             self.config_entry,
             data={**self.config_entry.data, **token_data},
