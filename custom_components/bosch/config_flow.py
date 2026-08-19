@@ -328,7 +328,19 @@ class BoschFlowHandler(config_entries.ConfigFlow):
 
         if uuid:
             await self.async_set_unique_id(str(uuid))
-            self._abort_if_unique_id_configured()
+            # If this UUID is already configured (e.g. the stored refresh
+            # token died and the user is redoing the OAuth flow), update
+            # the existing entry's tokens in place instead of aborting
+            # outright, so devices/entities/history are preserved.
+            self._abort_if_unique_id_configured(
+                updates={
+                    ACCESS_TOKEN: access_token,
+                    REFRESH_TOKEN: refresh_token,
+                    TOKEN_EXPIRES_AT: (
+                        token_expires_at.isoformat() if token_expires_at else None
+                    ),
+                }
+            )
 
         return self.async_create_entry(
             title=gateway.device_name or "Bosch EasyControl",
