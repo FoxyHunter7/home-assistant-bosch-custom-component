@@ -21,7 +21,7 @@ from bosch_thermostat_client.const import (
     SENSOR,
     ZN,
 )
-from bosch_thermostat_client.const.easycontrol import DV
+from bosch_thermostat_client.const.easycontrol import DV, EASYCONTROL
 from bosch_thermostat_client.exceptions import (
     DeviceException,
     EncryptionException,
@@ -236,10 +236,51 @@ class BoschGatewayEntry:
     def device_id(self) -> str:
         return self.config_entry.entry_id
 
+    @callback
+    def _async_persist_oauth_tokens(self) -> bool:
+        """Persist refreshed EasyControl OAuth tokens in the config entry.
+
+        bosch_thermostat_client's Oauth2Gateway refreshes OAuth access/
+        refresh tokens in memory whenever they are close to expiry, but it
+        never writes them back to Home Assistant's config entry storage
+        (its own _save_tokens() is a deliberate no-op in HA mode). Without
+        this, a restart or reload re-reads the stale/rotated tokens from
+        entry.data and the client is unable to refresh again.
+        """
+        if self._device_type != EASYCONTROL or self.gateway is None:
+            return False
+
+        token_data = {
+            ACCESS_TOKEN: self.gateway.access_token,
+            REFRESH_TOKEN: self.gateway.refresh_token,
+            TOKEN_EXPIRES_AT: self.gateway.token_expires_at,
+        }
+
+        if all(
+            self.config_entry.data.get(key) == value
+            for key, value in token_data.items()
+        ):
+            return False
+
+        self._access_token = token_data[ACCESS_TOKEN]
+        self._refresh_token = token_data[REFRESH_TOKEN]
+        self._token_expires_at = token_data[TOKEN_EXPIRES_AT]
+
+        self.hass.config_entries.async_update_entry(
+            self.config_entry,
+            data={**self.config_entry.data, **token_data},
+        )
+
+        _LOGGER.info(
+            "Persisted refreshed EasyControl OAuth credentials; expires at %s",
+            token_data[TOKEN_EXPIRES_AT],
+        )
+
+        return True
+
     async def async_init(self) -> bool:
         """Init async items in entry."""
         import bosch_thermostat_client as bosch
-        from bosch_thermostat_client.const.easycontrol import EASYCONTROL
 
         _LOGGER.debug("Initializing Bosch integration.")
         self._update_lock = asyncio.Lock()
@@ -336,6 +377,10 @@ class BoschGatewayEntry:
                 self._host,
                 self.uuid,
             )
+        finally:
+            # Persist tokens even if the exceptions above cause this call
+            # to fail/retry later; a rotated refresh token must not be lost.
+            self._async_persist_oauth_tokens()
         if not self.gateway.uuid:
             raise ConfigEntryNotReady(
                 "Cannot connect to Bosch gateway, host %s with UUID: %s",
@@ -458,12 +503,15 @@ class BoschGatewayEntry:
             return
         _LOGGER.debug("Updating Bosch thermostat entitites.")
         async with self._update_lock:
-            await self.component_update(SENSOR, event_time)
-            await self.component_update(BINARY_SENSOR, event_time)
-            await self.component_update(CLIMATE, event_time)
-            await self.component_update(WATER_HEATER, event_time)
-            await self.component_update(SWITCH, event_time)
-            await self.component_update(NUMBER, event_time)
+            try:
+                await self.component_update(SENSOR, event_time)
+                await self.component_update(BINARY_SENSOR, event_time)
+                await self.component_update(CLIMATE, event_time)
+                await self.component_update(WATER_HEATER, event_time)
+                await self.component_update(SWITCH, event_time)
+                await self.component_update(NUMBER, event_time)
+            finally:
+                self._async_persist_oauth_tokens()
             _LOGGER.debug("Finish updating entities. Waiting for next scheduled check.")
 
     async def firmware_refresh(self, event_time=None):
